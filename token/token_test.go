@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -93,4 +94,106 @@ func TestGenerateWithInvalidAuthKey(t *testing.T) {
 	bool, err := token.Generate()
 	assert.False(t, bool)
 	assert.Error(t, err)
+}
+
+// TokenStore integration tests
+
+// mockStore is a test double for token.TokenStore.
+type mockStore struct {
+	bearer   string
+	issuedAt int64
+	loadErr  error
+	storeErr error
+	stored   bool
+}
+
+func (m *mockStore) Load() (string, int64, error) {
+	if m.loadErr != nil {
+		return "", 0, m.loadErr
+	}
+	return m.bearer, m.issuedAt, nil
+}
+
+func (m *mockStore) Store(bearer string, issuedAt int64) error {
+	if m.storeErr != nil {
+		return m.storeErr
+	}
+	m.bearer = bearer
+	m.issuedAt = issuedAt
+	m.stored = true
+	return nil
+}
+
+func TestGenerateIfExpiredUsesStoreValue(t *testing.T) {
+	authKey, _ := token.AuthKeyFromFile("_fixtures/authkey-valid.p8")
+	store := &mockStore{
+		bearer:   "cached-bearer",
+		issuedAt: time.Now().Unix(),
+	}
+	tok := &token.Token{
+		AuthKey: authKey,
+		Store:   store,
+	}
+	bearer := tok.GenerateIfExpired()
+	assert.Equal(t, "cached-bearer", bearer)
+	// No new token was generated, so store should not have been written to
+	assert.False(t, store.stored)
+}
+
+func TestGenerateIfExpiredFallsBackOnStoreError(t *testing.T) {
+	authKey, _ := token.AuthKeyFromFile("_fixtures/authkey-valid.p8")
+	store := &mockStore{
+		loadErr: fmt.Errorf("redis connection refused"),
+	}
+	tok := &token.Token{
+		AuthKey: authKey,
+		Store:   store,
+	}
+	bearer := tok.GenerateIfExpired()
+	assert.NotEmpty(t, bearer)
+	assert.Equal(t, time.Now().Unix(), tok.IssuedAt)
+	// After generating, it should persist to the store
+	assert.True(t, store.stored)
+}
+
+func TestGenerateIfExpiredPersistsToStore(t *testing.T) {
+	authKey, _ := token.AuthKeyFromFile("_fixtures/authkey-valid.p8")
+	store := &mockStore{} // empty store, will trigger generation
+	tok := &token.Token{
+		AuthKey: authKey,
+		Store:   store,
+	}
+	bearer := tok.GenerateIfExpired()
+	assert.NotEmpty(t, bearer)
+	assert.True(t, store.stored)
+	assert.Equal(t, bearer, store.bearer)
+	assert.Equal(t, tok.IssuedAt, store.issuedAt)
+}
+
+func TestGenerateIfExpiredWithNilStore(t *testing.T) {
+	authKey, _ := token.AuthKeyFromFile("_fixtures/authkey-valid.p8")
+	tok := &token.Token{
+		AuthKey: authKey,
+	}
+	bearer := tok.GenerateIfExpired()
+	assert.NotEmpty(t, bearer)
+	assert.Equal(t, time.Now().Unix(), tok.IssuedAt)
+}
+
+func TestGenerateIfExpiredStoreExpiredToken(t *testing.T) {
+	authKey, _ := token.AuthKeyFromFile("_fixtures/authkey-valid.p8")
+	// Store returns an expired token
+	store := &mockStore{
+		bearer:   "old-bearer",
+		issuedAt: time.Now().Add(-60 * time.Minute).Unix(),
+	}
+	tok := &token.Token{
+		AuthKey: authKey,
+		Store:   store,
+	}
+	bearer := tok.GenerateIfExpired()
+	assert.NotEqual(t, "old-bearer", bearer)
+	assert.NotEmpty(t, bearer)
+	// Should have persisted the new token
+	assert.True(t, store.stored)
 }

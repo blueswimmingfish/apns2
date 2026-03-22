@@ -27,6 +27,18 @@ var (
 	ErrAuthKeyNil      = errors.New("token: AuthKey was nil")
 )
 
+// TokenStore is an interface for loading and persisting bearer tokens.
+// Implementations allow tokens to be shared across multiple instances
+// (e.g. via Redis) instead of being held only in local memory.
+type TokenStore interface {
+	// Load retrieves the current bearer token and its issued-at timestamp.
+	// Returns empty string and zero if no token is stored.
+	Load() (bearer string, issuedAt int64, err error)
+
+	// Store persists the bearer token and its issued-at timestamp.
+	Store(bearer string, issuedAt int64) error
+}
+
 // Token represents an Apple Provider Authentication Token (JSON Web Token).
 type Token struct {
 	sync.Mutex
@@ -35,6 +47,7 @@ type Token struct {
 	TeamID   string
 	IssuedAt int64
 	Bearer   string
+	Store    TokenStore
 }
 
 // AuthKeyFromFile loads a .p8 certificate from a local file and returns a
@@ -65,13 +78,29 @@ func AuthKeyFromBytes(bytes []byte) (*ecdsa.PrivateKey, error) {
 }
 
 // GenerateIfExpired checks to see if the token is about to expire and
-// generates a new token.
+// generates a new token. If a TokenStore is configured, it will attempt
+// to load a shared token before generating a new one, and persist newly
+// generated tokens to the store.
 func (t *Token) GenerateIfExpired() (bearer string) {
 	t.Lock()
 	defer t.Unlock()
+
+	if t.Store != nil {
+		if b, iat, err := t.Store.Load(); err == nil && b != "" {
+			t.Bearer = b
+			t.IssuedAt = iat
+		}
+	}
+
 	if t.Expired() {
 		t.Generate()
+		if t.Store != nil {
+			// Best-effort persist; failure is non-fatal since the
+			// token is still valid in memory.
+			t.Store.Store(t.Bearer, t.IssuedAt)
+		}
 	}
+
 	return t.Bearer
 }
 
